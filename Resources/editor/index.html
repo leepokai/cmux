@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cmux Editor</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+
+  body { background: #1e1e1e; color: #ccc; }
+  @media (prefers-color-scheme: light) {
+    body { background: #fff; color: #333; }
+  }
+
+  #toolbar {
+    display: flex; align-items: center; gap: 8px;
+    height: 36px; padding: 0 12px;
+    background: #2d2d2d; border-bottom: 1px solid #3e3e3e;
+    -webkit-user-select: none; user-select: none;
+    -webkit-app-region: no-drag;
+  }
+  @media (prefers-color-scheme: light) {
+    #toolbar { background: #f5f5f5; border-bottom: 1px solid #ddd; }
+  }
+
+  #filename {
+    flex: 1; font-size: 13px; font-weight: 500;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    color: #ccc;
+  }
+  @media (prefers-color-scheme: light) {
+    #filename { color: #333; }
+  }
+
+  #dirty-dot {
+    display: none; width: 8px; height: 8px; border-radius: 50%;
+    background: #f0a020; flex-shrink: 0;
+  }
+  #dirty-dot.visible { display: block; }
+
+  #save-btn {
+    padding: 4px 12px; font-size: 12px; font-weight: 500;
+    border: none; border-radius: 4px; cursor: pointer;
+    background: #0a84ff; color: #fff;
+    display: none;
+  }
+  #save-btn.visible { display: block; }
+  #save-btn:hover { background: #0070e0; }
+
+  #editor-container { height: calc(100% - 36px); }
+</style>
+</head>
+<body>
+<div id="toolbar">
+  <span id="filename">Untitled</span>
+  <span id="dirty-dot"></span>
+  <button id="save-btn">Save</button>
+</div>
+<div id="editor-container"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/loader.min.js"></script>
+<script>
+(function() {
+  'use strict';
+
+  var editor = null;
+  var currentFilePath = null;
+  var isDirty = false;
+  var pendingCallbacks = {};
+  var callbackIdCounter = 0;
+
+  // Bridge: send message to Swift
+  function postToSwift(op, payload) {
+    var id = String(++callbackIdCounter);
+    var msg = Object.assign({ op: op, id: id }, payload || {});
+    window.webkit.messageHandlers.cmuxEditor.postMessage(msg);
+    return new Promise(function(resolve, reject) {
+      pendingCallbacks[id] = { resolve: resolve, reject: reject };
+    });
+  }
+
+  // Bridge: Swift replies here
+  window.__cmuxReply = function(reply) {
+    var cb = pendingCallbacks[reply.id];
+    if (!cb) return;
+    delete pendingCallbacks[reply.id];
+    if (reply.error) {
+      cb.reject(new Error(reply.error));
+    } else {
+      cb.resolve(reply.result);
+    }
+  };
+
+  // Detect language from file extension
+  function detectLanguage(filePath) {
+    if (!filePath) return 'plaintext';
+    var ext = filePath.split('.').pop().toLowerCase();
+    var map = {
+      js: 'javascript', jsx: 'javascript', mjs: 'javascript',
+      ts: 'typescript', tsx: 'typescript',
+      py: 'python', rb: 'ruby', rs: 'rust', go: 'go',
+      java: 'java', kt: 'kotlin', scala: 'scala',
+      c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', cxx: 'cpp', hpp: 'cpp',
+      cs: 'csharp', swift: 'swift', m: 'objective-c',
+      html: 'html', htm: 'html', css: 'css', scss: 'scss', less: 'less',
+      json: 'json', yaml: 'yaml', yml: 'yaml', toml: 'toml',
+      xml: 'xml', svg: 'xml',
+      md: 'markdown', mdx: 'markdown',
+      sh: 'shell', bash: 'shell', zsh: 'shell', fish: 'shell',
+      sql: 'sql', graphql: 'graphql',
+      dockerfile: 'dockerfile',
+      lua: 'lua', r: 'r', php: 'php', perl: 'perl', pl: 'perl',
+      zig: 'zig',
+    };
+    return map[ext] || 'plaintext';
+  }
+
+  function setDirty(dirty) {
+    isDirty = dirty;
+    var dot = document.getElementById('dirty-dot');
+    var btn = document.getElementById('save-btn');
+    if (dirty) {
+      dot.classList.add('visible');
+      btn.classList.add('visible');
+    } else {
+      dot.classList.remove('visible');
+      btn.classList.remove('visible');
+    }
+    postToSwift('dirtyChanged', { dirty: dirty });
+  }
+
+  function saveFile() {
+    if (!editor || !currentFilePath || !isDirty) return;
+    var content = editor.getValue();
+    postToSwift('writeFile', { path: currentFilePath, content: content })
+      .then(function() { setDirty(false); })
+      .catch(function(err) { console.error('Save failed:', err); });
+  }
+
+  // Called from Swift to open a file
+  window.__cmuxOpenFile = function(filePath) {
+    currentFilePath = filePath;
+    var name = filePath.split('/').pop();
+    document.getElementById('filename').textContent = name;
+    document.title = name;
+
+    postToSwift('readFile', { path: filePath })
+      .then(function(content) {
+        if (!editor) return;
+        var lang = detectLanguage(filePath);
+        var model = monaco.editor.createModel(content || '', lang);
+        var oldModel = editor.getModel();
+        editor.setModel(model);
+        if (oldModel) oldModel.dispose();
+        setDirty(false);
+      })
+      .catch(function(err) {
+        console.error('Failed to read file:', err);
+      });
+  };
+
+  // Save button
+  document.getElementById('save-btn').addEventListener('click', saveFile);
+
+  // Initialize Monaco
+  require.config({
+    paths: { vs: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs' }
+  });
+
+  require(['vs/editor/editor.main'], function() {
+    var isDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+
+    editor = monaco.editor.create(document.getElementById('editor-container'), {
+      value: '',
+      language: 'plaintext',
+      theme: isDark ? 'vs-dark' : 'vs',
+      automaticLayout: true,
+      minimap: { enabled: false },
+      fontSize: 13,
+      lineNumbers: 'on',
+      renderWhitespace: 'selection',
+      scrollBeyondLastLine: false,
+      wordWrap: 'on',
+      tabSize: 4,
+      insertSpaces: true,
+      padding: { top: 8 },
+    });
+
+    // Track dirty state
+    editor.onDidChangeModelContent(function() {
+      if (!isDirty) setDirty(true);
+    });
+
+    // Cmd+S to save
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, saveFile);
+
+    // Theme switching
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function(e) {
+      monaco.editor.setTheme(e.matches ? 'vs-dark' : 'vs');
+    });
+
+    // Notify Swift that editor is ready
+    postToSwift('editorReady', {});
+  });
+})();
+</script>
+</body>
+</html>

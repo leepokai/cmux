@@ -3105,7 +3105,12 @@ struct ContentView: View {
                 for panelId in orderedPanelIds {
                     guard let panel = workspace.panels[panelId] else { continue }
                     let panelTitle = panelDisplayName(workspace: workspace, panelId: panelId, fallback: panel.displayTitle)
-                    let typeLabel: String = (panel.panelType == .browser) ? "Browser" : "Terminal"
+                    let typeLabel: String
+                    switch panel.panelType {
+                    case .browser: typeLabel = "Browser"
+                    case .editor: typeLabel = "Editor"
+                    case .terminal: typeLabel = "Terminal"
+                    }
                     let panelKeywords = CommandPaletteSwitcherSearchIndexer.keywords(
                         baseKeywords: [
                             "tab",
@@ -5613,6 +5618,8 @@ struct VerticalTabsSidebar: View {
                 .background(Color.clear)
                 .modifier(ClearScrollBackground())
             }
+            SidebarEditorButton(tabManager: tabManager)
+                .frame(maxWidth: .infinity, alignment: .leading)
 #if DEBUG
             SidebarDevFooter(updateViewModel: updateViewModel)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -6117,6 +6124,40 @@ private final class SidebarCommandKeyMonitor: ObservableObject {
         if let hostWindowDidResignKeyObserver {
             NotificationCenter.default.removeObserver(hostWindowDidResignKeyObserver)
             self.hostWindowDidResignKeyObserver = nil
+        }
+    }
+}
+
+private struct SidebarEditorButton: View {
+    @ObservedObject var tabManager: TabManager
+
+    var body: some View {
+        Button(action: openFilePicker) {
+            Image(systemName: "curlybraces")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(Color(nsColor: .secondaryLabelColor))
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Open file in editor")
+        .padding(.horizontal, 10)
+        .padding(.bottom, 4)
+    }
+
+    private func openFilePicker() {
+        guard let workspace = tabManager.tabs.first(where: { $0.id == tabManager.selectedTabId }) else { return }
+        guard let paneId = workspace.bonsplitController.focusedPaneId else { return }
+
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                _ = workspace.newEditorSurface(inPane: paneId, fileURL: url)
+            }
         }
     }
 }

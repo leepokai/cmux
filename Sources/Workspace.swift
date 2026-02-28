@@ -339,6 +339,9 @@ extension Workspace {
                 backHistoryURLStrings: historySnapshot.backHistoryURLStrings,
                 forwardHistoryURLStrings: historySnapshot.forwardHistoryURLStrings
             )
+        case .editor:
+            // Editor panels are not persisted in MVP
+            return nil
         }
 
         return SessionPanelSnapshot(
@@ -513,6 +516,9 @@ extension Workspace {
             }
             applySessionPanelMetadata(snapshot, toPanelId: browserPanel.id)
             return browserPanel.id
+        case .editor:
+            // Editor panels are not restored in MVP
+            return nil
         }
     }
 
@@ -984,6 +990,7 @@ final class Workspace: Identifiable, ObservableObject {
     private enum SurfaceKind {
         static let terminal = "terminal"
         static let browser = "browser"
+        static let editor = "editor"
     }
 
     // MARK: - Initialization
@@ -1276,12 +1283,18 @@ final class Workspace: Identifiable, ObservableObject {
         panels[panelId] as? BrowserPanel
     }
 
+    func editorPanel(for panelId: UUID) -> EditorPanel? {
+        panels[panelId] as? EditorPanel
+    }
+
     private func surfaceKind(for panel: any Panel) -> String {
         switch panel.panelType {
         case .terminal:
             return SurfaceKind.terminal
         case .browser:
             return SurfaceKind.browser
+        case .editor:
+            return SurfaceKind.editor
         }
     }
 
@@ -2112,6 +2125,79 @@ final class Workspace: Identifiable, ObservableObject {
         installBrowserPanelSubscription(browserPanel)
 
         return browserPanel
+    }
+
+    func newEditorSurface(
+        inPane paneId: PaneID,
+        fileURL: URL,
+        focus: Bool? = nil
+    ) -> EditorPanel? {
+        let shouldFocusNewTab = focus ?? (bonsplitController.focusedPaneId == paneId)
+
+        let editorPanel = EditorPanel(
+            workspaceId: id,
+            fileURL: fileURL
+        )
+        panels[editorPanel.id] = editorPanel
+        panelTitles[editorPanel.id] = editorPanel.displayTitle
+
+        guard let newTabId = bonsplitController.createTab(
+            title: editorPanel.displayTitle,
+            icon: editorPanel.displayIcon,
+            kind: SurfaceKind.editor,
+            isDirty: editorPanel.isDirty,
+            isLoading: false,
+            isPinned: false,
+            inPane: paneId
+        ) else {
+            panels.removeValue(forKey: editorPanel.id)
+            panelTitles.removeValue(forKey: editorPanel.id)
+            return nil
+        }
+
+        surfaceIdToPanelId[newTabId] = editorPanel.id
+
+        if shouldFocusNewTab {
+            bonsplitController.focusPane(paneId)
+            bonsplitController.selectTab(newTabId)
+            editorPanel.focus()
+            applyTabSelection(tabId: newTabId, inPane: paneId)
+        }
+
+        installEditorPanelSubscription(editorPanel)
+
+        return editorPanel
+    }
+
+    private func installEditorPanelSubscription(_ editorPanel: EditorPanel) {
+        let subscription = Publishers.CombineLatest(
+            editorPanel.$fileName.removeDuplicates(),
+            editorPanel.$hasUnsavedChanges.removeDuplicates()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self, weak editorPanel] _, _ in
+            guard let self = self,
+                  let editorPanel = editorPanel,
+                  let tabId = self.surfaceIdFromPanelId(editorPanel.id) else { return }
+            guard let existing = self.bonsplitController.tab(tabId) else { return }
+
+            let nextTitle = editorPanel.displayTitle
+            if self.panelTitles[editorPanel.id] != nextTitle {
+                self.panelTitles[editorPanel.id] = nextTitle
+            }
+            let resolvedTitle = self.resolvedPanelTitle(panelId: editorPanel.id, fallback: nextTitle)
+            let titleUpdate: String? = existing.title == resolvedTitle ? nil : resolvedTitle
+            let dirtyUpdate: Bool? = existing.isDirty == editorPanel.isDirty ? nil : editorPanel.isDirty
+
+            guard titleUpdate != nil || dirtyUpdate != nil else { return }
+            self.bonsplitController.updateTab(
+                tabId,
+                title: titleUpdate,
+                hasCustomTitle: self.panelCustomTitles[editorPanel.id] != nil,
+                isDirty: dirtyUpdate
+            )
+        }
+        panelSubscriptions[editorPanel.id] = subscription
     }
 
     /// Close a panel.
